@@ -19,7 +19,13 @@ contract PTVSClaimInjectorV2 is AccessControl {
     bytes32 public constant TEE_ORACLE_SIGNER_ROLE = keccak256("TEE_ORACLE_SIGNER_ROLE");
 
     uint16 public constant MAX_BPS = 10000; // 100.00%
+    uint16 public constant MIN_SAFE_THRESHOLD_BPS = 6000; // 60.00%
+    uint16 public constant MAX_SAFE_THRESHOLD_BPS = 8500; // 85.00%
+    uint256 public constant THRESHOLD_TIMELOCK = 7 days;
+
     uint16 public criticalIntegrityThresholdBps = 7500; // 75.00% minimum physical integrity
+    uint16 public pendingThresholdBps;
+    uint64 public thresholdChangeEffectiveAt;
 
     enum AssetLifecycleState {
         HOLLOW_UNVERIFIED,   // RFC-003: Token minted but locked pending QFER
@@ -45,6 +51,9 @@ contract PTVSClaimInjectorV2 is AccessControl {
     /// @notice Replay protection nonce per asset
     mapping(address => uint256) public assetNonces;
 
+    /// @notice Registry of approved TEE enclave measurements (L-01)
+    mapping(bytes32 => bool) public approvedEnclaveMeasurements;
+
     event QFERStateInjected(
         address indexed rwaToken,
         bytes32 indexed qferRootHash,
@@ -66,25 +75,101 @@ contract PTVSClaimInjectorV2 is AccessControl {
         bytes32 evidenceHash
     );
 
+    event ThresholdChangeProposed(
+        uint16 newThresholdBps,
+        uint64 effectiveAt
+    );
+
+    event ThresholdChangeApplied(
+        uint16 oldThresholdBps,
+        uint16 newThresholdBps
+    );
+
+    event ThresholdChangeCancelled(
+        uint16 cancelledThresholdBps
+    );
+
+    event EnclaveMeasurementUpdated(
+        bytes32 indexed measurement,
+        bool approved
+    );
+
     error InvalidTEEAttestationSignature();
     error InvalidIntegrityScore();
-    error AssetNotActiveOrFrozen();
+    error UnapprovedEnclaveMeasurement();
+    error NonSequentialMilestone(uint8 currentCompleted, uint8 attemptedMilestone);
+    error ThresholdOutOfBounds(uint16 attemptedBps);
+    error ThresholdTimelockNotReady(uint64 currentTimestamp, uint64 effectiveAt);
+    error NoPendingThresholdChange();
+    error ZeroAddressNotAllowed();
 
     constructor(address initialAdmin, address kmsHsmOracleAddress) {
+        if (initialAdmin == address(0) || kmsHsmOracleAddress == address(0)) {
+            revert ZeroAddressNotAllowed();
+        }
         _grantRole(DEFAULT_ADMIN_ROLE, initialAdmin);
         _grantRole(GOVERNANCE_ROLE, initialAdmin);
         _grantRole(TEE_ORACLE_SIGNER_ROLE, kmsHsmOracleAddress);
     }
 
     /**
+     * @notice Approves or revokes a TEE enclave measurement digest.
+     */
+    function setApprovedEnclaveMeasurement(
+        bytes32 measurement,
+        bool approved
+    ) external onlyRole(GOVERNANCE_ROLE) {
+        approvedEnclaveMeasurements[measurement] = approved;
+        emit EnclaveMeasurementUpdated(measurement, approved);
+    }
+
+    /**
+     * @notice Proposes a new critical integrity threshold subject to a 7-day timelock.
+     */
+    function proposeThresholdChange(
+        uint16 newThresholdBps
+    ) external onlyRole(GOVERNANCE_ROLE) {
+        if (newThresholdBps < MIN_SAFE_THRESHOLD_BPS || newThresholdBps > MAX_SAFE_THRESHOLD_BPS) {
+            revert ThresholdOutOfBounds(newThresholdBps);
+        }
+        pendingThresholdBps = newThresholdBps;
+        thresholdChangeEffectiveAt = uint64(block.timestamp + THRESHOLD_TIMELOCK);
+        emit ThresholdChangeProposed(newThresholdBps, thresholdChangeEffectiveAt);
+    }
+
+    /**
+     * @notice Applies a previously proposed threshold change once the timelock has elapsed.
+     */
+    function applyThresholdChange() external {
+        uint64 effectiveAt = thresholdChangeEffectiveAt;
+        if (effectiveAt == 0) revert NoPendingThresholdChange();
+        if (block.timestamp < effectiveAt) {
+            revert ThresholdTimelockNotReady(uint64(block.timestamp), effectiveAt);
+        }
+
+        uint16 oldThreshold = criticalIntegrityThresholdBps;
+        uint16 nextThreshold = pendingThresholdBps;
+
+        criticalIntegrityThresholdBps = nextThreshold;
+        pendingThresholdBps = 0;
+        thresholdChangeEffectiveAt = 0;
+
+        emit ThresholdChangeApplied(oldThreshold, nextThreshold);
+    }
+
+    /**
+     * @notice Cancels a pending threshold change proposal.
+     */
+    function cancelThresholdChange() external onlyRole(GOVERNANCE_ROLE) {
+        if (thresholdChangeEffectiveAt == 0) revert NoPendingThresholdChange();
+        uint16 cancelled = pendingThresholdBps;
+        pendingThresholdBps = 0;
+        thresholdChangeEffectiveAt = 0;
+        emit ThresholdChangeCancelled(cancelled);
+    }
+
+    /**
      * @notice Injects a hardware-attested QFER state update from Google Cloud Confidential Space.
-     * @param rwaToken Address of the ERC-3643 compliant RWA token.
-     * @param qferRootHash SHA-256 hash of the Qualified Forensic Evidence Record.
-     * @param teeEnclaveMeasurement Expected measurement digest of the AMD SEV-SNP enclave.
-     * @param zkSolvencyNullifier Commitment hash of the RFC-006 ZK-SNARK solvency proof.
-     * @param integrityIndexBps Physical Integrity Index (Ifis) in basis points (0 - 10000).
-     * @param milestoneId Current verified construction/rehabilitation milestone (0 if operational).
-     * @param hsmSignature ECDSA signature generated inside Google Cloud KMS FIPS 140-3 HSM.
      */
     function injectPhysicalState(
         address rwaToken,
@@ -95,7 +180,11 @@ contract PTVSClaimInjectorV2 is AccessControl {
         uint8 milestoneId,
         bytes calldata hsmSignature
     ) external {
+        if (rwaToken == address(0)) revert ZeroAddressNotAllowed();
         if (integrityIndexBps > MAX_BPS) revert InvalidIntegrityScore();
+        if (!approvedEnclaveMeasurements[teeEnclaveMeasurement]) {
+            revert UnapprovedEnclaveMeasurement();
+        }
 
         uint256 currentNonce = assetNonces[rwaToken];
 
@@ -118,13 +207,23 @@ contract PTVSClaimInjectorV2 is AccessControl {
             revert InvalidTEEAttestationSignature();
         }
 
+        PhysicalStateRecord storage record = _assetStates[rwaToken];
+
+        // Enforce sequential milestone progression when a milestone > current is presented
+        if (milestoneId > record.completedMilestones) {
+            if (milestoneId != record.completedMilestones + 1) {
+                revert NonSequentialMilestone(record.completedMilestones, milestoneId);
+            }
+            record.completedMilestones = milestoneId;
+            emit EscrowMilestoneUnlocked(rwaToken, milestoneId, qferRootHash);
+        }
+
         assetNonces[rwaToken] = currentNonce + 1;
 
         (AssetLifecycleState computedState, uint16 computedHaircut) = _evaluateRiskParameters(
             integrityIndexBps
         );
 
-        PhysicalStateRecord storage record = _assetStates[rwaToken];
         record.qferRootHash = qferRootHash;
         record.teeEnclaveMeasurement = teeEnclaveMeasurement;
         record.zkSolvencyNullifier = zkSolvencyNullifier;
@@ -132,11 +231,6 @@ contract PTVSClaimInjectorV2 is AccessControl {
         record.dynamicHaircutBps = computedHaircut;
         record.lastTelemetrySync = uint64(block.timestamp);
         record.state = computedState;
-
-        if (milestoneId > record.completedMilestones) {
-            record.completedMilestones = milestoneId;
-            emit EscrowMilestoneUnlocked(rwaToken, milestoneId, qferRootHash);
-        }
 
         if (zkSolvencyNullifier != bytes32(0)) {
             emit ZKSolvencyProofRecorded(rwaToken, zkSolvencyNullifier, uint64(block.timestamp));
@@ -158,33 +252,60 @@ contract PTVSClaimInjectorV2 is AccessControl {
     function _evaluateRiskParameters(
         uint16 integrityIndexBps
     ) internal view returns (AssetLifecycleState state, uint16 haircutBps) {
-        if (integrityIndexBps >= 9500) {
+        uint256 threshold = criticalIntegrityThresholdBps;
+        uint256 score = integrityIndexBps;
+
+        if (score >= 9500) {
             return (AssetLifecycleState.ACTIVE_VERIFIED, 150); // Prime condition: 1.50% base haircut
-        } else if (integrityIndexBps >= criticalIntegrityThresholdBps) {
-            uint16 degradation = 9500 - integrityIndexBps;
-            return (AssetLifecycleState.ACTIVE_VERIFIED, 150 + degradation); // Proportional risk buffer
-        } else if (integrityIndexBps >= 5000) {
-            uint16 penalty = (criticalIntegrityThresholdBps - integrityIndexBps) * 2;
-            return (AssetLifecycleState.DEGRADED_HAIRCUT, 2500 + penalty); // Heavy haircut enforced
+        } else if (score >= threshold) {
+            uint256 degradation = 9500 - score;
+            uint256 haircut = 150 + degradation;
+            return (
+                AssetLifecycleState.ACTIVE_VERIFIED,
+                haircut > MAX_BPS ? MAX_BPS : uint16(haircut)
+            );
+        } else if (score >= 5000) {
+            uint256 penalty = (threshold - score) * 2;
+            uint256 haircut = 2500 + penalty;
+            return (
+                AssetLifecycleState.DEGRADED_HAIRCUT,
+                haircut > MAX_BPS ? MAX_BPS : uint16(haircut)
+            );
         } else {
             return (AssetLifecycleState.FROZEN_REMEDIATION, MAX_BPS); // Critical hazard: 100% haircut & freeze
         }
     }
 
     /**
-     * @notice External view hook for ERC-3643 Identity/Compliance modules and DeFi Repo pools.
+     * @notice Strict compliance check: true only when asset is in ACTIVE_VERIFIED state.
+     */
+    function isAssetFullyCompliant(address rwaToken) external view returns (bool) {
+        return _assetStates[rwaToken].state == AssetLifecycleState.ACTIVE_VERIFIED;
+    }
+
+    /**
+     * @notice Transferability check allowing ACTIVE_VERIFIED and DEGRADED_HAIRCUT (with haircut).
+     */
+    function isAssetTransferable(address rwaToken) external view returns (bool) {
+        AssetLifecycleState currentState = _assetStates[rwaToken].state;
+        return (
+            currentState == AssetLifecycleState.ACTIVE_VERIFIED ||
+            currentState == AssetLifecycleState.DEGRADED_HAIRCUT
+        );
+    }
+
+    /**
+     * @notice Backward-compatible view hook; callers should also inspect dynamicHaircutBps.
      */
     function isAssetCompliantAndActive(address rwaToken) external view returns (bool) {
         AssetLifecycleState currentState = _assetStates[rwaToken].state;
-        return (currentState == AssetLifecycleState.ACTIVE_VERIFIED || currentState == AssetLifecycleState.DEGRADED_HAIRCUT);
+        return (
+            currentState == AssetLifecycleState.ACTIVE_VERIFIED ||
+            currentState == AssetLifecycleState.DEGRADED_HAIRCUT
+        );
     }
 
     function getPhysicalState(address rwaToken) external view returns (PhysicalStateRecord memory) {
         return _assetStates[rwaToken];
-    }
-
-    function updateCriticalThreshold(uint16 newThresholdBps) external onlyRole(GOVERNANCE_ROLE) {
-        require(newThresholdBps >= 5000 && newThresholdBps <= 9500, "Out of institutional bounds");
-        criticalIntegrityThresholdBps = newThresholdBps;
     }
 }
